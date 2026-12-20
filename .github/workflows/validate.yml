@@ -1,0 +1,343 @@
+name: Validate Skills
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate pure-Markdown skills, frontmatter, secrets, and placeholders
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import stat
+          import sys
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          SKILLS_DIR = ROOT / "skills"
+          README_PATH = ROOT / "README.md"
+
+          errors = []
+
+          def err(msg):
+              errors.append(msg)
+
+          def parse_double_quoted(val, src, key):
+              out = []
+              i = 1
+              n = len(val)
+              closed = False
+              while i < n:
+                  ch = val[i]
+                  if ch == "\\":
+                      if i + 1 >= n:
+                          err(f"{src}: trailing backslash in double-quoted '{key}'")
+                          return ""
+                      nxt = val[i + 1]
+                      escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+                      out.append(escapes.get(nxt, nxt))
+                      i += 2
+                      continue
+                  if ch == '"':
+                      closed = True
+                      tail = val[i + 1 :]
+                      if tail and not (re.match(r"^\s+$", tail) or re.match(r"^\s+#", tail)):
+                          err(f"{src}: unexpected trailing text or unescaped quote in '{key}'")
+                      break
+                  out.append(ch)
+                  i += 1
+              if not closed:
+                  err(f"{src}: unclosed double-quoted value for '{key}'")
+              return "".join(out)
+
+          def parse_single_quoted(val, src, key):
+              out = []
+              i = 1
+              n = len(val)
+              closed = False
+              while i < n:
+                  ch = val[i]
+                  if ch == "'":
+                      if i + 1 < n and val[i + 1] == "'":
+                          out.append("'")
+                          i += 2
+                          continue
+                      closed = True
+                      tail = val[i + 1 :]
+                      if tail and not (re.match(r"^\s+$", tail) or re.match(r"^\s+#", tail)):
+                          err(f"{src}: unexpected trailing text after single-quoted '{key}'")
+                      break
+                  out.append(ch)
+                  i += 1
+              if not closed:
+                  err(f"{src}: unclosed single-quoted value for '{key}'")
+              return "".join(out)
+
+          def parse_block_scalar(lines, start_idx, indicator, src, key):
+              style = indicator[0]
+              chomp = indicator[1:] if len(indicator) > 1 else ""
+              block = []
+              i = start_idx
+              while i < len(lines):
+                  line = lines[i]
+                  if line == "":
+                      block.append("")
+                      i += 1
+                      continue
+                  if line.startswith("\t"):
+                      err(f"{src}: tab indentation not allowed in block scalar for '{key}'")
+                      break
+                  if line.startswith(" "):
+                      block.append(line)
+                      i += 1
+                      continue
+                  break
+
+              non_empty = [ln for ln in block if ln != ""]
+              if not non_empty:
+                  err(f"{src}: empty block scalar for '{key}'")
+                  return "", i
+
+              indent = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+              stripped = [ln[indent:] if ln != "" else "" for ln in block]
+
+              trailing_blanks = 0
+              while stripped and stripped[-1] == "":
+                  stripped.pop()
+                  trailing_blanks += 1
+
+              if style == "|":
+                  result = "\n".join(stripped)
+              else:
+                  parts = []
+                  para = []
+                  for ln in stripped:
+                      if ln == "":
+                          if para:
+                              parts.append(" ".join(para))
+                              para = []
+                          parts.append("")
+                      else:
+                          para.append(ln.strip())
+                  if para:
+                      parts.append(" ".join(para))
+                  folded = []
+                  for idx, item in enumerate(parts):
+                      if item == "":
+                          folded.append("\n")
+                      else:
+                          if idx > 0 and parts[idx - 1] != "":
+                              folded.append(" ")
+                          folded.append(item)
+                  result = "".join(folded)
+
+              if chomp == "-":
+                  return result, i
+              if chomp == "+":
+                  return result + ("\n" * (trailing_blanks + 1)), i
+              return result + "\n", i
+
+          def parse_frontmatter(text, src):
+              lines = text.splitlines()
+              if not lines or lines[0] != "---":
+                  err(f"{src}: missing opening YAML frontmatter delimiter '---' on line 1")
+                  return None, ""
+              end_idx = None
+              for idx in range(1, len(lines)):
+                  if lines[idx] == "---":
+                      end_idx = idx
+                      break
+              if end_idx is None:
+                  err(f"{src}: missing closing YAML frontmatter delimiter '---'")
+                  return None, ""
+
+              fm_lines = lines[1:end_idx]
+              body = "\n".join(lines[end_idx + 1 :])
+              data = {}
+              i = 0
+              while i < len(fm_lines):
+                  line = fm_lines[i]
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      i += 1
+                      continue
+                  if line[0] in (" ", "\t"):
+                      err(f"{src}: unexpected indented line in frontmatter: {line!r}")
+                      i += 1
+                      continue
+                  m = re.match(r"^([A-Za-z0-9_-]+):(.*)$", line)
+                  if not m:
+                      err(f"{src}: invalid frontmatter line: {line!r}")
+                      i += 1
+                      continue
+                  key = m.group(1)
+                  raw_after = m.group(2)
+                  if key in data:
+                      err(f"{src}: duplicate frontmatter key '{key}'")
+                  if raw_after and not raw_after.startswith(" "):
+                      err(f"{src}: missing space after colon for key '{key}'")
+                  val_part = raw_after.lstrip(" ").rstrip()
+                  if val_part in ("|", "|-", "|+", ">", ">-", ">+"):
+                      val, i = parse_block_scalar(fm_lines, i + 1, val_part, src, key)
+                  elif val_part.startswith('"'):
+                      val = parse_double_quoted(val_part, src, key)
+                      i += 1
+                  elif val_part.startswith("'"):
+                      val = parse_single_quoted(val_part, src, key)
+                      i += 1
+                  else:
+                      if not val_part or val_part.startswith("#"):
+                          err(f"{src}: empty value for frontmatter key '{key}'")
+                          val = ""
+                      else:
+                          unquoted = re.split(r"\s+#", val_part, maxsplit=1)[0].rstrip()
+                          if ": " in unquoted or unquoted.endswith(":"):
+                              err(f"{src}: unescaped ': ' or trailing ':' in unquoted value for '{key}'")
+                          val = unquoted
+                      i += 1
+                  data[key] = val
+              return data, body
+
+          secret_patterns = [
+              ("AWS access key", re.compile("AK" + "IA" + "[0-9A-Z]{16}")),
+              ("GitHub token", re.compile("gh" + "[pousr]_" + "[A-Za-z0-9]{20,}")),
+              ("GitHub fine-grained token", re.compile("github_" + "pat_" + "[A-Za-z0-9_]{20,}")),
+              ("Google API key", re.compile("AI" + "za" + "[0-9A-Za-z_-]{35}")),
+              ("Google OAuth access token", re.compile("ya" + r"29\." + "[0-9A-Za-z_-]{20,}")),
+              ("Slack token", re.compile("xox" + "[baprs]-" + "[0-9A-Za-z-]{10,}")),
+              ("Private key block", re.compile("-----BEG" + "IN " + r"(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+              ("API secret key", re.compile("sk-" + "(?:live|proj)-" + "[A-Za-z0-9_-]{20,}")),
+              ("Live secret key", re.compile("sk_" + "live_" + "[A-Za-z0-9]{20,}")),
+          ]
+          placeholder_re = re.compile(r"\b(?:" + "TO" + "DO|" + "TB" + "D|" + "FIX" + "ME)\b")
+
+          def scan_text(text, src):
+              for label, pat in secret_patterns:
+                  if pat.search(text):
+                      err(f"{src}: potential leaked secret detected ({label})")
+              for m in placeholder_re.finditer(text):
+                  err(f"{src}: disallowed placeholder marker '{m.group(0)}'")
+
+          # (a) Validate skills/ structure
+          if not SKILLS_DIR.exists() or not SKILLS_DIR.is_dir() or SKILLS_DIR.is_symlink():
+              err("skills/ directory missing or is a symlink")
+              skill_dirs = []
+          else:
+              skill_dirs = []
+              for entry in sorted(SKILLS_DIR.iterdir()):
+                  st = os.lstat(entry)
+                  if stat.S_ISLNK(st.st_mode):
+                      err(f"{entry.relative_to(ROOT)}: symlinks are forbidden inside skills/")
+                      continue
+                  if not stat.S_ISDIR(st.st_mode):
+                      err(f"{entry.relative_to(ROOT)}: unexpected non-directory entry at skills/ root")
+                      continue
+                  skill_dirs.append(entry)
+                  skill_md = entry / "SKILL.md"
+                  if not skill_md.exists():
+                      err(f"{entry.relative_to(ROOT)}: missing required SKILL.md")
+                  else:
+                      md_st = os.lstat(skill_md)
+                      if stat.S_ISLNK(md_st.st_mode) or not stat.S_ISREG(md_st.st_mode):
+                          err(f"{skill_md.relative_to(ROOT)}: SKILL.md must be a regular non-symlink file")
+              if not skill_dirs:
+                  err("skills/ contains no skill directories")
+
+          # (b) Pure Markdown, no symlinks, no executable bits inside skills/
+          md_files = []
+          if SKILLS_DIR.exists() and SKILLS_DIR.is_dir() and not SKILLS_DIR.is_symlink():
+              for dirpath, dirnames, filenames in os.walk(SKILLS_DIR, topdown=True, followlinks=False):
+                  dp = Path(dirpath)
+                  for dname in list(dirnames):
+                      dpath = dp / dname
+                      st = os.lstat(dpath)
+                      if stat.S_ISLNK(st.st_mode):
+                          err(f"{dpath.relative_to(ROOT)}: symlink directory forbidden inside skills/")
+                          dirnames.remove(dname)
+                  for fname in filenames:
+                      fpath = dp / fname
+                      rel = fpath.relative_to(ROOT)
+                      st = os.lstat(fpath)
+                      if stat.S_ISLNK(st.st_mode):
+                          err(f"{rel}: symlink file forbidden inside skills/")
+                          continue
+                      if not stat.S_ISREG(st.st_mode):
+                          err(f"{rel}: non-regular file forbidden inside skills/")
+                          continue
+                      if stat.S_IMODE(st.st_mode) & 0o111:
+                          err(f"{rel}: executable file mode bits forbidden inside skills/")
+                      if fpath.suffix.lower() != ".md":
+                          err(f"{rel}: non-Markdown file forbidden inside skills/")
+                          continue
+                      md_files.append(fpath)
+
+          # (c) Validate frontmatter and scan skills/*.md
+          name_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+          for fpath in sorted(md_files):
+              rel = fpath.relative_to(ROOT)
+              try:
+                  text = fpath.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  err(f"{rel}: invalid UTF-8 encoding")
+                  continue
+              scan_text(text, str(rel))
+              if fpath.name == "SKILL.md" and fpath.parent.parent == SKILLS_DIR:
+                  fm, body = parse_frontmatter(text, str(rel))
+                  if fm is None:
+                      continue
+                  if not body.strip():
+                      err(f"{rel}: empty Markdown body after frontmatter")
+                  name = fm.get("name", "")
+                  desc = fm.get("description", "")
+                  if not isinstance(name, str) or not name.strip():
+                      err(f"{rel}: missing or empty 'name'")
+                  else:
+                      if len(name) > 64 or not name_re.fullmatch(name):
+                          err(f"{rel}: invalid 'name' format '{name}' (expected lowercase hyphenated alphanumeric, max 64 chars)")
+                      if name != fpath.parent.name:
+                          err(f"{rel}: 'name' ('{name}') must equal directory name ('{fpath.parent.name}')")
+                  if not isinstance(desc, str) or not desc.strip():
+                      err(f"{rel}: missing or empty 'description'")
+                  else:
+                      if len(desc) >= 1024:
+                          err(f"{rel}: 'description' length {len(desc)} must be < 1024 chars")
+                      if "Use when" not in desc:
+                          err(f"{rel}: 'description' must include 'Use when'")
+                      if "Do NOT use for" not in desc:
+                          err(f"{rel}: 'description' must include 'Do NOT use for'")
+
+          # (d) Scan README.md
+          if not README_PATH.exists():
+              err("README.md missing")
+          else:
+              rst = os.lstat(README_PATH)
+              if stat.S_ISLNK(rst.st_mode) or not stat.S_ISREG(rst.st_mode):
+                  err("README.md must be a regular non-symlink file")
+              else:
+                  try:
+                      readme_text = README_PATH.read_text(encoding="utf-8")
+                      if not readme_text.strip():
+                          err("README.md is empty")
+                      scan_text(readme_text, "README.md")
+                  except UnicodeDecodeError:
+                      err("README.md: invalid UTF-8 encoding")
+
+          if errors:
+              for e in errors:
+                  print(f"ERROR: {e}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"OK: validated {len(skill_dirs)} skill(s), {len(md_files)} Markdown file(s), and README.md")
+          PY
